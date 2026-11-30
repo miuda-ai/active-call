@@ -17,7 +17,7 @@ use active_call::{
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -33,6 +33,7 @@ struct WebhookPayload {
 }
 
 struct TestNode {
+    app: AppState,
     http_port: u16,
     sip_port: u16,
     webhook_rx: mpsc::Receiver<WebhookPayload>,
@@ -104,6 +105,7 @@ async fn spawn_node(codecs: Vec<String>) -> TestNode {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     TestNode {
+        app,
         http_port,
         sip_port,
         webhook_rx,
@@ -1478,6 +1480,116 @@ async fn sip_reject_after_early_media_ringing_sends_final_response() {
         !hangup.contains("Canceled") && !hangup.contains("canceled"),
         "reject was reported as a caller cancel: {hangup}"
     );
+}
+
+#[tokio::test]
+async fn sip_accept_inherits_playbook_realtime() {
+    let mut node = spawn_node(vec![]).await;
+    let server = format!("127.0.0.1:{}", node.sip_port).parse().unwrap();
+
+    for (case, ring_first, override_realtime) in [
+        ("direct", false, false),
+        ("ring-first", true, false),
+        ("override", true, true),
+    ] {
+        let realtime = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let realtime_url = format!("ws://{}", realtime.local_addr().unwrap());
+        let playbook = format!(
+            r#"---
+llm:
+  provider: openai
+greeting: Test greeting
+realtime:
+  provider: "{realtime_url}"
+  apiKey: test-key
+  extra:
+    instructions: from-playbook
+---
+"#
+        );
+
+        let uac = SipUac::new(server, 0).await;
+        let call_id = format!("realtime-{case}@127.0.0.1");
+        uac.socket
+            .send_to(
+                uac.invite(&call_id, "fromtag-realtime", &format!("z9hG4bK{case}"), PCMU_OFFER)
+                    .as_bytes(),
+                uac.server,
+            )
+            .await
+            .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(5), node.webhook_rx.recv())
+            .await
+            .expect("webhook not called")
+            .expect("webhook channel closed");
+        assert_eq!(payload.sip_call_id, call_id);
+        node.app
+            .pending_playbooks
+            .lock()
+            .await
+            .insert(payload.dialog_id.clone(), (playbook, Instant::now()));
+
+        let (mut control, _) = connect_async(format!(
+            "ws://127.0.0.1:{}/call/sip?id={}&dump=false",
+            node.http_port, payload.dialog_id
+        ))
+        .await
+        .expect("failed to attach SIP control websocket");
+        if ring_first {
+            control
+                .send(Message::text(r#"{"command":"ringing","earlyMedia":true}"#))
+                .await
+                .unwrap();
+            let (ringing, _, seen) = uac
+                .wait_for_status("SIP/2.0 183", Duration::from_secs(5))
+                .await;
+            assert!(ringing, "{case}: no 183 after ringing: {seen:?}");
+        }
+
+        let option = if override_realtime {
+            serde_json::json!({
+                "realtime": {
+                    "provider": realtime_url,
+                    "apiKey": "test-key",
+                    "extra": {"instructions": "from-accept"}
+                }
+            })
+        } else {
+            serde_json::json!({})
+        };
+        control
+            .send(Message::text(
+                serde_json::json!({"command": "accept", "option": option}).to_string(),
+            ))
+            .await
+            .unwrap();
+        let (answered, response, seen) = uac
+            .wait_for_status("SIP/2.0 200", Duration::from_secs(5))
+            .await;
+        assert!(answered, "{case}: no 200 after accept: {seen:?}");
+        let to_tag = SipUac::header_tag(&response.unwrap(), "To:").unwrap();
+        uac.socket
+            .send_to(
+                uac.ack(&call_id, "fromtag-realtime", &to_tag, &format!("z9hG4bKack-{case}"))
+                    .as_bytes(),
+                uac.server,
+            )
+            .await
+            .unwrap();
+
+        let update = tokio::time::timeout(Duration::from_secs(5), async {
+            let (socket, _) = realtime.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let message = ws.next().await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(message.to_text().unwrap()).unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: no realtime session.update after accept"));
+        let expected = if override_realtime { "from-accept" } else { "from-playbook" };
+        assert_eq!(update["type"], "session.update", "{case}");
+        assert_eq!(update["session"]["instructions"], expected, "{case}");
+        control.close(None).await.unwrap();
+    }
 }
 
 /// End to end: a `dtmf` command on an answered SIP call must put one RFC 4733

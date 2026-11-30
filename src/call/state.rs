@@ -95,6 +95,9 @@ impl CallProgress {
             if option.monitor.is_none() {
                 option.monitor = existing.monitor.clone();
             }
+            if option.realtime.is_none() {
+                option.realtime = existing.realtime.clone();
+            }
         }
         option
     }

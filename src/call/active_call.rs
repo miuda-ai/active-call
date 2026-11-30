@@ -1932,6 +1932,14 @@ impl ActiveCall {
             }
             option = self.invite_or_accept(option, "accept".to_string()).await?;
         } else {
+            if option.realtime.is_none() {
+                option.realtime = self
+                    .progress
+                    .load()
+                    .option
+                    .as_ref()
+                    .and_then(|stored| stored.realtime.clone());
+            }
             option.check_default();
             if let Some(opt) = self.build_record_option(&option) {
                 self.media_stream.update_recorder_option(opt).await;
