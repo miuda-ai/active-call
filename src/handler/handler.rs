@@ -425,7 +425,7 @@ pub async fn call_handler(
                         let command = match serde_json::from_str::<Command>(&text) {
                             Ok(cmd) => cmd,
                             Err(e) => {
-                                warn!(session_id, %text, "Failed to parse command {}", e);
+                                warn!(session_id, error = %e, "Failed to parse command");
                                 continue;
                             }
                         };

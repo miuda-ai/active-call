@@ -295,7 +295,7 @@ impl<'de> Deserialize<'de> for RealtimeType {
 pub struct RealtimeOption {
     pub provider: Option<RealtimeType>,
     pub model: Option<String>,
-    #[serde(alias = "apiKey")]
+    #[serde(alias = "apiKey", skip_serializing)]
     pub secret_key: Option<String>,
     pub secret_id: Option<String>,
     pub endpoint: Option<String>,

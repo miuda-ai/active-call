@@ -237,19 +237,29 @@ mod tests {
     }
 
     #[test]
-    fn realtime_invite_debug_redacts_api_key() {
-        let command: Command = serde_json::from_value(serde_json::json!({
-            "command": "invite",
-            "option": {"realtime": {"provider": "openai", "apiKey": "dummy-realtime-key"}},
-        }))
-        .unwrap();
+    fn realtime_commands_accept_api_key_without_serializing_it() {
+        for (name, field) in [("invite", "apiKey"), ("accept", "secretKey")] {
+            let command: Command = serde_json::from_value(serde_json::json!({
+                "command": name,
+                "option": {"realtime": {"provider": "openai", (field): "dummy-realtime-key"}},
+            }))
+            .unwrap();
+            let option = match &command {
+                Command::Invite { option } | Command::Accept { option } => option,
+                _ => unreachable!(),
+            };
+            let realtime = option.realtime.as_ref().unwrap();
+            assert_eq!(realtime.secret_key.as_deref(), Some("dummy-realtime-key"));
 
-        let debug = format!("{command:?}");
-        assert!(debug.contains(r#"secret_key: Some("***")"#));
-        assert!(!debug.contains("dummy-realtime-key"));
+            let debug = format!("{command:?}");
+            assert!(debug.contains(r#"secret_key: Some("***")"#));
+            assert!(!debug.contains("dummy-realtime-key"));
 
-        let serialized = serde_json::to_value(&command).unwrap();
-        assert_eq!(serialized["option"]["realtime"]["secretKey"], "dummy-realtime-key");
+            let serialized = serde_json::to_value(&command).unwrap();
+            let json = &serialized["option"]["realtime"];
+            assert_eq!(json["provider"], "openai");
+            assert!(json.get("secretKey").is_none());
+        }
     }
 
     #[test]
