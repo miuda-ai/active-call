@@ -90,6 +90,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn realtime_secret_key_is_omitted_from_call_records() {
+        let option = CallOption {
+            realtime: Some(crate::RealtimeOption {
+                model: Some("gpt-realtime".to_string()),
+                secret_key: Some("dummy-realtime-key".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let call = make_active_call_with_option(option.clone()).await;
+        call.set_refer_leg(Some(LegShared::new(
+            1,
+            true,
+            CallProgress {
+                session_id: "refer-session".to_string(),
+                option: Some(option),
+                ..Default::default()
+            },
+        )));
+
+        let record = serde_json::to_value(call.get_callrecord().unwrap()).unwrap();
+        for leg in [&record, &record["referCallrecord"]] {
+            let realtime = &leg["option"]["realtime"];
+            assert_eq!(realtime["model"], "gpt-realtime");
+            assert!(realtime.get("secretKey").is_none());
+        }
+
+        let progress = call.progress.load();
+        let realtime = progress.option.as_ref().unwrap().realtime.as_ref().unwrap();
+        assert_eq!(realtime.secret_key.as_deref(), Some("dummy-realtime-key"));
+    }
+
+    #[tokio::test]
     async fn test_tts_ssrc_reuse_for_autohangup() -> Result<()> {
         let mut option = crate::CallOption::default();
         option.tts = Some(crate::synthesis::SynthesisOption::default());
@@ -1899,6 +1932,14 @@ impl ActiveCall {
             }
             option = self.invite_or_accept(option, "accept".to_string()).await?;
         } else {
+            if option.realtime.is_none() {
+                option.realtime = self
+                    .progress
+                    .load()
+                    .option
+                    .as_ref()
+                    .and_then(|stored| stored.realtime.clone());
+            }
             option.check_default();
             if let Some(opt) = self.build_record_option(&option) {
                 self.media_stream.update_recorder_option(opt).await;

@@ -44,8 +44,11 @@ pub struct SipOption {
     pub realm: Option<String>,
     pub contact: Option<String>,
     pub headers: Option<HashMap<String, String>>,
+    #[serde(alias = "hangupHeaders")]
     pub hangup_headers: Option<HashMap<String, String>>,
+    #[serde(alias = "extractHeaders")]
     pub extract_headers: Option<Vec<String>>,
+    #[serde(alias = "enableSrtp")]
     pub enable_srtp: Option<bool>,
 }
 
@@ -292,7 +295,7 @@ impl<'de> Deserialize<'de> for RealtimeType {
 pub struct RealtimeOption {
     pub provider: Option<RealtimeType>,
     pub model: Option<String>,
-    #[serde(alias = "apiKey")]
+    #[serde(alias = "apiKey", skip_serializing)]
     pub secret_key: Option<String>,
     pub secret_id: Option<String>,
     pub endpoint: Option<String>,
