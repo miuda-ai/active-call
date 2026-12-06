@@ -28,8 +28,38 @@ fn load_i16<S: Simd, const U: usize>(simd: S, q: &[i16]) -> [S::f32s; U] {
     out
 }
 
+/// Element type of a weight matrix: i16 (quantized, widened on load) or plain f32.
+pub trait Weight: Copy + Default {
+    fn to_f32(self) -> f32;
+    /// Loads `U * f32s::LEN` weights as `U` f32 vectors.
+    fn load<S: Simd, const U: usize>(simd: S, w: &[Self]) -> [S::f32s; U];
+}
+
+impl Weight for i16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+    #[inline(always)]
+    fn load<S: Simd, const U: usize>(simd: S, w: &[Self]) -> [S::f32s; U] {
+        load_i16::<S, U>(simd, w)
+    }
+}
+
+impl Weight for f32 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self
+    }
+    #[inline(always)]
+    fn load<S: Simd, const U: usize>(simd: S, w: &[Self]) -> [S::f32s; U] {
+        let n = S::f32s::LEN;
+        core::array::from_fn(|u| S::f32s::from_slice(simd, &w[u * n..(u + 1) * n]))
+    }
+}
+
 /// `out[t * oc + j] += scales[j] * sum over i of xs[i * T + t] * w[rows[i] * oc + j]`,
-/// for `t < T`, `j < oc`. Weights `w` are i16 with one scale per output channel.
+/// for `t < T`, `j < oc`, with one scale per output channel.
 ///
 /// Accumulates `T` output rows at once so each weight vector is loaded and converted once and
 /// reused for all `T` timesteps; the weights (far larger than L1) dominate memory traffic.
@@ -38,11 +68,11 @@ fn load_i16<S: Simd, const U: usize>(simd: S, q: &[i16]) -> [S::f32s; U] {
 /// Meant to be called from inside a `dispatch!` region so it inlines into a
 /// target-feature context; dispatch once per inference, not per call.
 #[inline(always)]
-pub fn fma_rows_multi<S: Simd, const T: usize, const U: usize>(
+pub fn fma_rows_multi<S: Simd, W: Weight, const T: usize, const U: usize>(
     simd: S,
     out: &mut [f32],
     oc: usize,
-    w: &[i16],
+    w: &[W],
     scales: &[f32],
     rows: &[usize],
     xs: &[f32],
@@ -50,18 +80,18 @@ pub fn fma_rows_multi<S: Simd, const T: usize, const U: usize>(
     let n = S::f32s::LEN;
     let mut j = 0;
     while j + U * n <= oc {
-        fma_block::<S, T, U>(simd, out, oc, w, scales, rows, xs, j);
+        fma_block::<S, W, T, U>(simd, out, oc, w, scales, rows, xs, j);
         j += U * n;
     }
     while j + n <= oc {
-        fma_block::<S, T, 1>(simd, out, oc, w, scales, rows, xs, j);
+        fma_block::<S, W, T, 1>(simd, out, oc, w, scales, rows, xs, j);
         j += n;
     }
     for jj in j..oc {
         for t in 0..T {
             let mut acc = 0.0f32;
             for (&r, xr) in rows.iter().zip(xs.as_chunks::<T>().0) {
-                acc += w[r * oc + jj] as f32 * xr[t];
+                acc += w[r * oc + jj].to_f32() * xr[t];
             }
             out[t * oc + jj] += acc * scales[jj];
         }
@@ -69,11 +99,11 @@ pub fn fma_rows_multi<S: Simd, const T: usize, const U: usize>(
 }
 
 #[inline(always)]
-fn fma_block<S: Simd, const T: usize, const U: usize>(
+fn fma_block<S: Simd, W: Weight, const T: usize, const U: usize>(
     simd: S,
     out: &mut [f32],
     oc: usize,
-    w: &[i16],
+    w: &[W],
     scales: &[f32],
     rows: &[usize],
     xs: &[f32],
@@ -86,7 +116,7 @@ fn fma_block<S: Simd, const T: usize, const U: usize>(
     for (&r, xr) in rows.iter().zip(xs.as_chunks::<T>().0) {
         let start = r * oc + j;
         let wr = &w[start..start + U * n];
-        let w_v = load_i16::<S, U>(simd, wr);
+        let w_v = W::load::<S, U>(simd, wr);
         for t in 0..T {
             let x_vec = S::f32s::splat(simd, xr[t]);
             for u in 0..U {
@@ -114,10 +144,10 @@ const UNROLL: usize = 8;
 ///
 /// Single-timestep, register-blocked variant of [`fma_rows_multi`] with explicit row offsets.
 #[inline(always)]
-pub fn fma_rows<S: Simd>(
+pub fn fma_rows<S: Simd, W: Weight>(
     simd: S,
     out: &mut [f32],
-    w: &[i16],
+    w: &[W],
     scales: &[f32],
     rows: &[(usize, f32)],
 ) {
@@ -130,7 +160,7 @@ pub fn fma_rows<S: Simd>(
         let mut acc = [zero; UNROLL];
         for &(off, x) in rows {
             let x_vec = S::f32s::splat(simd, x);
-            let w_v = load_i16::<S, UNROLL>(simd, &w[off + j..off + j + UNROLL * n]);
+            let w_v = W::load::<S, UNROLL>(simd, &w[off + j..off + j + UNROLL * n]);
             for u in 0..UNROLL {
                 acc[u] = w_v[u].mul_add(x_vec, acc[u]);
             }
@@ -148,7 +178,7 @@ pub fn fma_rows<S: Simd>(
         let mut acc = zero;
         for &(off, x) in rows {
             let x_vec = S::f32s::splat(simd, x);
-            let [w_v] = load_i16::<S, 1>(simd, &w[off + j..off + j + n]);
+            let [w_v] = W::load::<S, 1>(simd, &w[off + j..off + j + n]);
             acc = w_v.mul_add(x_vec, acc);
         }
         let scale_v = S::f32s::from_slice(simd, &scales[j..j + n]);
@@ -160,7 +190,7 @@ pub fn fma_rows<S: Simd>(
     for jj in j..len {
         let mut acc = 0.0f32;
         for &(off, x) in rows {
-            acc += w[off + jj] as f32 * x;
+            acc += w[off + jj].to_f32() * x;
         }
         out[jj] += acc * scales[jj];
     }
