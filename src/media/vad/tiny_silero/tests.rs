@@ -160,8 +160,8 @@ fn test_vad_engine_timestamps_and_decisions() {
 }
 
 /// Plain scalar f32 forward pass over the unquantized weights; the accuracy reference for the
-/// i16-quantized SIMD path. Shares the FFT, window and sigmoid/tanh LUTs with production so
-/// only the weight quantization (and summation order) differs.
+/// SIMD path and its i16 layers. Shares the FFT, window and sigmoid/tanh LUTs with production
+/// so only the weight quantization (and summation order) differs.
 struct F32Reference {
     model: Arc<SileroModel>,
     h: Vec<f32>,
@@ -175,20 +175,15 @@ impl F32Reference {
     fn new(dequantized: bool) -> Self {
         let mut model = SileroModel::new().unwrap();
         if dequantized {
-            let dq = |w: &mut QWeights, oc: usize| {
-                for (i, v) in w.exact.iter_mut().enumerate() {
-                    *v = w.q[i] as f32 * w.scales[i % oc];
+            fn dq<W: simd::Weight>(w: &mut QWeights<W>, oc: usize) {
+                for i in 0..w.exact.len() {
+                    w.exact[i] = w.get(i, oc);
                 }
-            };
-            for conv in [
-                &mut model.enc0,
-                &mut model.enc1,
-                &mut model.enc2,
-                &mut model.enc3,
-            ] {
-                let oc = conv.out_channels;
-                dq(&mut conv.weights, oc);
             }
+            dq(&mut model.enc0.weights, model.enc0.out_channels);
+            dq(&mut model.enc1.weights, model.enc1.out_channels);
+            dq(&mut model.enc2.weights, model.enc2.out_channels);
+            dq(&mut model.enc3.weights, model.enc3.out_channels);
             dq(&mut model.out_layer.weights, 1);
             dq(&mut model.lstm_w_ih, 4 * HIDDEN_SIZE);
             dq(&mut model.lstm_w_hh, 4 * HIDDEN_SIZE);
@@ -201,7 +196,7 @@ impl F32Reference {
         }
     }
 
-    fn conv(layer: &Conv1dLayer, input: &[f32], input_len: usize) -> Vec<f32> {
+    fn conv<W>(layer: &Conv1dLayer<W>, input: &[f32], input_len: usize) -> Vec<f32> {
         let w = &layer.weights.exact; // [IC, K, OC]
         let oc = layer.out_channels;
         let out_len =
@@ -365,9 +360,10 @@ fn synthesized_speech_is_detected() {
     for (name, pcm) in clips() {
         let p = probs(&pcm);
         let voiced = p.iter().filter(|&&x| x > 0.5).count();
-        assert!(max(&p) > 0.8, "{name}: max = {}", max(&p));
+        // v6.3 is stricter than v6.2: ru_alena_address peaks at ~0.76 with 27 voiced chunks
+        assert!(max(&p) > 0.7, "{name}: max = {}", max(&p));
         assert!(
-            voiced >= 40,
+            voiced >= 25,
             "{name}: only {voiced} voiced chunks of {}",
             p.len()
         );
@@ -389,7 +385,9 @@ fn speech_then_silence_drops_back() {
         pcm.extend(vec![0i16; 32000]);
         let p = probs(&pcm);
         let tail = &p[p.len() - 5..];
-        assert!(max(tail) < 0.1, "{name}: tail = {tail:?}");
+        // v6.3 decays slowly on digital silence (~0.15 after 2 s of ru_filipp_fast), but stays
+        // well under the quiet cutoff (voice_threshold - QUIET_MARGIN)
+        assert!(max(tail) < 0.2, "{name}: tail = {tail:?}");
     }
 }
 

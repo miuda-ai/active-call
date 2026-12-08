@@ -134,13 +134,14 @@ pub struct SileroModel {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
 
-    enc0: Conv1dLayer,
+    // i16 where the weights are (enc0 + LSTM are ~75% of them); enc1-enc3 stay f32, see QWeights
+    enc0: Conv1dLayer<i16>,
     enc1: Conv1dLayer,
     enc2: Conv1dLayer,
     enc3: Conv1dLayer,
 
-    lstm_w_ih: QWeights,
-    lstm_w_hh: QWeights,
+    lstm_w_ih: QWeights<i16>,
+    lstm_w_hh: QWeights<i16>,
     lstm_b_ih: Vec<f32>,
     lstm_b_hh: Vec<f32>,
 
@@ -241,7 +242,7 @@ impl SileroModel {
                     }
                 }
 
-                self.lstm_w_ih = QWeights::quantize(&transformed, 4 * h);
+                self.lstm_w_ih = Precision::pack(&transformed, 4 * h);
             } else if name == "lstm0_w_hh" {
                 // Transform from [4*H, H] to [H, 4*H]
                 let mut transformed = vec![0.0; data_f32.len()];
@@ -251,7 +252,7 @@ impl SileroModel {
                         transformed[j * 4 * h + i] = data_f32[i * h + j];
                     }
                 }
-                self.lstm_w_hh = QWeights::quantize(&transformed, 4 * h);
+                self.lstm_w_hh = Precision::pack(&transformed, 4 * h);
             } else if name == "lstm0_b_ih" {
                 self.lstm_b_ih = data_f32;
             } else if name == "lstm0_b_hh" {
@@ -348,20 +349,52 @@ pub struct TinySilero {
     session: SileroSession,
 }
 
-/// Weights stored as i16 with one f32 scale per output channel (`value = q * scale`).
+/// Weights with one f32 scale per output channel (`value = q * scale`).
 ///
-/// Weight traffic dominates inference time, so halving it beats the extra convert; i16 per
-/// channel keeps the error ~256x below int8 (relative error ~3e-5 of the channel's max).
+/// Either i16 with per-channel scales (relative error ~3e-5 of the channel's max, half the
+/// weight traffic), or f32 with unit scales. With the v6.3 weights, enc0 and the LSTM take i16
+/// at <5e-4 probability error each, but enc1-enc3 together moved probabilities by up to ~0.016
+/// vs f32, so they stay f32.
 #[derive(Default)]
-struct QWeights {
-    q: Vec<i16>,
+struct QWeights<W = f32> {
+    q: Vec<W>,
     scales: Vec<f32>,
     /// Unquantized weights, kept so tests can build an exact f32 reference.
     #[cfg(test)]
     exact: Vec<f32>,
 }
 
-impl QWeights {
+/// How a layer stores its weights.
+trait Precision: simd::Weight {
+    /// Packs `w`, where the output channel of element `i` is `i % oc`.
+    fn pack(w: &[f32], oc: usize) -> QWeights<Self>;
+}
+
+impl Precision for i16 {
+    fn pack(w: &[f32], oc: usize) -> QWeights<Self> {
+        QWeights::quantize(w, oc)
+    }
+}
+
+impl Precision for f32 {
+    fn pack(w: &[f32], oc: usize) -> QWeights<Self> {
+        QWeights {
+            q: w.to_vec(),
+            scales: vec![1.0; oc],
+            #[cfg(test)]
+            exact: w.to_vec(),
+        }
+    }
+}
+
+impl<W: simd::Weight> QWeights<W> {
+    /// Dequantized value of element `i`.
+    fn get(&self, i: usize, oc: usize) -> f32 {
+        self.q[i].to_f32() * self.scales[i % oc]
+    }
+}
+
+impl QWeights<i16> {
     /// Quantizes `w`, where the output channel of element `i` is `i % oc`.
     fn quantize(w: &[f32], oc: usize) -> Self {
         let mut max_abs = vec![0.0f32; oc];
@@ -388,15 +421,10 @@ impl QWeights {
             exact: w.to_vec(),
         }
     }
-
-    /// Dequantized value of element `i`.
-    fn get(&self, i: usize, oc: usize) -> f32 {
-        self.q[i] as f32 * self.scales[i % oc]
-    }
 }
 
-struct Conv1dLayer {
-    weights: QWeights,      // [in_c, k, out_c]
+struct Conv1dLayer<W = f32> {
+    weights: QWeights<W>,   // [in_c, k, out_c]
     bias: Option<Vec<f32>>, // [out_c]
     in_channels: usize,
     out_channels: usize,
@@ -407,7 +435,7 @@ struct Conv1dLayer {
     relu: bool,
 }
 
-impl Conv1dLayer {
+impl<W: Precision> Conv1dLayer<W> {
     fn new(
         in_channels: usize,
         out_channels: usize,
@@ -445,7 +473,7 @@ impl Conv1dLayer {
                 }
             }
         }
-        self.weights = QWeights::quantize(&transformed, self.out_channels);
+        self.weights = W::pack(&transformed, self.out_channels);
     }
 
     fn load_bias(&mut self, b: Vec<f32>) {
@@ -493,7 +521,7 @@ impl Conv1dLayer {
             }
         }
 
-        simd::fma_rows_multi::<S, T, U>(
+        simd::fma_rows_multi::<S, W, T, U>(
             simd,
             output,
             self.out_channels,
