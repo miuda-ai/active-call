@@ -79,7 +79,7 @@ async fn spawn_node(sip_port: u16) -> TestNode {
         }),
         accept_timeout: Some("10s".to_string()),
         rtp_start_port: Some(32000 + port_key * 20),
-        rtp_end_port: Some(32020 + port_key * 20),
+        rtp_end_port: Some(32018 + port_key * 20),
         media_cache_path: "./target/tmp_media".to_string(),
         ..Default::default()
     };
