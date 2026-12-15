@@ -628,7 +628,19 @@ impl RtcTrack {
                         break;
                     }
 
-                    Some(event) = events.next() => {
+                    event = events.next() => {
+                        // The unfold stream completes when the pc event channel
+                        // closes (e.g. `pc.close()` during teardown racing the
+                        // cancel token). Leaving this branch pattern-matched as
+                        // `Some(_)` would let the next loop iteration poll the
+                        // finished Unfold again, panicking inside futures-util
+                        // ("Unfold must not be polled after it returned
+                        // Poll::Ready(None)") and killing the stats/rtp-timeout
+                        // watchdog. Break on `None` instead.
+                        let Some(event) = event else {
+                            debug!(track_id=%track_id_log, "PeerConnection event channel closed; event loop exiting");
+                            break;
+                        };
                         event_count += 1;
                         let event_type = match &event {
                             PeerConnectionEvent::Track(_) => "Track",
