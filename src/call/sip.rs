@@ -599,9 +599,18 @@ impl DialogStateReceiverGuard {
                     // RFC 3515: the 202 opens an implicit subscription; report
                     // progress on the parent dialog. Whether the transfer is
                     // actually attempted is decided by the call actor. The
-                    // Trying NOTIFY waits for the next Confirmed event — the
-                    // 202 itself flips the dialog back to confirmed, so this
-                    // is deterministic and free of state races.
+                    // Trying NOTIFY goes out right after the 202: the dialog
+                    // is confirmed (the REFER arrived in-dialog), and current
+                    // rsipstack no longer re-emits a Confirmed event for the
+                    // 202, so waiting for one would stall the NOTIFY forever.
+                    // The TransferRequest is broadcast first, and the NOTIFY
+                    // is sent from a detached task: `notify_refer` blocks
+                    // until the referrer's 200 (or a ~32 s retransmit
+                    // timeout), which must not stall the dialog loop or the
+                    // transfer decision. The short delay inside that task only
+                    // lets the transaction's command queue flush the 202 (the
+                    // reply above is queued, the NOTIFY is sent directly) so
+                    // the NOTIFY can never overtake its 202 on the wire.
                     let notifier = Arc::new(ReferProgressNotifier::new(
                         self.dialog_layer.clone(),
                         dialog_id.clone(),
@@ -619,9 +628,16 @@ impl DialogStateReceiverGuard {
                             leg_session_id: Some(
                                 states.leg.progress.load_full().session_id.clone()
                             ),
-                            notify: Some(notifier),
+                            notify: Some(notifier.clone()),
                         })
                         .ok();
+                    crate::spawn({
+                        let notifier = notifier.clone();
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            notifier.trying().await;
+                        }
+                    });
                 }
                 DialogState::Notify(dialog_id, _req, tx_handle) => {
                     info!(
