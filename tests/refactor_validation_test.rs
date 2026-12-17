@@ -74,9 +74,11 @@ async fn test_call_lifecycle_play_and_hangup() {
         .try_init()
         .ok();
 
-    let sip_port = 35070;
-    let http_port = 9070;
-    let webhook_port = 9970;
+    // Dynamic ports: the machine may run services on the fixed ones (a
+    // leftover long-running app once held the hardcoded UDP port here).
+    let sip_port = portpicker::pick_unused_port().expect("no free sip port");
+    let http_port = portpicker::pick_unused_port().expect("no free http port");
+    let webhook_port = portpicker::pick_unused_port().expect("no free webhook port");
     let config = create_test_config(sip_port, http_port, webhook_port);
 
     let (tx, mut rx) = mpsc::channel(1);
@@ -242,10 +244,10 @@ async fn test_app_invite_sipbot_wait() {
         .try_init()
         .ok();
 
-    let sip_port = 35071;
-    let http_port = 9071;
-    let webhook_port = 9971;
-    let bot_sip_port = 35080;
+    let sip_port = portpicker::pick_unused_port().expect("no free sip port");
+    let http_port = portpicker::pick_unused_port().expect("no free http port");
+    let webhook_port = portpicker::pick_unused_port().expect("no free webhook port");
+    let bot_sip_port = portpicker::pick_unused_port().expect("no free bot sip port");
 
     let config = create_test_config(sip_port, http_port, webhook_port);
 
