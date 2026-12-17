@@ -104,6 +104,12 @@ pub struct CallOption {
     pub monitor: Option<MonitorOption>,
     pub enable_ice_lite: Option<bool>,
     pub ringback_detection: Option<RingbackDetectionOption>,
+    /// Internal pipeline sample rate for the whole call, in Hz. `8000` runs
+    /// the media pipeline (processor chains, subscribe output, recording,
+    /// monitor taps, VAD/denoise/AGC/ASR input) at 8 kHz; anything else uses
+    /// the default 16 kHz. Only `8000` and `16000` are accepted.
+    #[serde(alias = "samplerate")]
+    pub sample_rate: Option<u32>,
 }
 
 impl Default for CallOption {
@@ -134,6 +140,7 @@ impl Default for CallOption {
             monitor: None,
             enable_ice_lite: None,
             ringback_detection: None,
+            sample_rate: None,
         }
     }
 }
@@ -148,6 +155,16 @@ impl CallOption {
         }
         if let Some(realtime) = &mut self.realtime {
             realtime.check_default();
+        }
+        self.sample_rate = crate::media::validate_pipeline_samplerate(self.sample_rate);
+    }
+
+    /// The effective internal pipeline sample rate for this call: `8000` when
+    /// the option asks for it, otherwise the default 16 kHz.
+    pub fn pipeline_samplerate(&self) -> u32 {
+        match self.sample_rate {
+            Some(8000) => 8000,
+            _ => crate::media::INTERNAL_SAMPLERATE,
         }
     }
 

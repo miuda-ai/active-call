@@ -425,8 +425,10 @@ async fn test_tts_track_configuration() -> Result<()> {
 
     let frame = frame.unwrap();
 
-    // Verify the sample rate matches our configuration
-    assert_eq!(frame.sample_rate, 16000, "Sample rate mismatch");
+    // Verify the sample rate matches our configuration: the track emits at
+    // its configured output rate (the frame tag describes the samples; the
+    // call's pipeline resamples on reception).
+    assert_eq!(frame.sample_rate, custom_sample_rate, "Sample rate mismatch");
 
     // Stop the track
     tts_track.stop().await?;

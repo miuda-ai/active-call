@@ -710,6 +710,23 @@ impl MediaStream {
         }
     }
 
+    /// Apply the call's pipeline sample rate to a track that is already
+    /// running (e.g. a caller leg started during ringing whose accept option
+    /// now carries `sampleRate`). The chain's rate is shared state, so the
+    /// change reaches the track's already-spawned workers; frames emitted from
+    /// then on carry the new rate.
+    pub async fn set_track_pipeline_rate(&self, track_id: &TrackId, sample_rate: u32) {
+        if let Some((track, _)) = self.tracks.lock().await.get_mut(track_id) {
+            track.as_mut().processor_chain().set_sample_rate(sample_rate);
+            info!(
+                session_id = self.id,
+                track_id = %track_id,
+                sample_rate,
+                "pipeline sample rate applied to running track"
+            );
+        }
+    }
+
     pub async fn append_processor(
         &self,
         track_id: &TrackId,

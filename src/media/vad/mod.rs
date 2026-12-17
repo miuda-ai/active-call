@@ -2,11 +2,13 @@ use crate::event::{EventSender, SessionEvent};
 use crate::media::processor::Processor;
 use crate::media::{AudioFrame, PcmBuf, Samples};
 use anyhow::Result;
+use audio_codec::BoxedResampler;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::any::Any;
 use std::collections::VecDeque;
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
 
 pub(crate) mod simd;
 pub mod tiny_silero;
@@ -185,6 +187,13 @@ struct VadProcessorInner {
     current_speech_start: Option<u64>,
     temp_end: Option<u64>,
     refer: Option<bool>,
+    /// Stateful resampler feeding the engine when frames arrive at a rate the
+    /// model does not expect. The TinySilero model consumes 16 kHz audio, but
+    /// the pipeline may run at 8 kHz (`sampleRate: 8000`); the frame itself is
+    /// NOT rewritten - other processors in the chain keep seeing the pipeline
+    /// rate.
+    engine_resampler: Option<BoxedResampler>,
+    engine_resampler_src: u32,
 }
 pub struct VadProcessor {
     inner: VadProcessorInner,
@@ -201,6 +210,38 @@ pub trait VadEngine: Send + Sync + Any {
 }
 
 impl VadProcessorInner {
+    /// Model input rate: TinySilero consumes 16 kHz PCM (512-sample chunks).
+    const ENGINE_SAMPLERATE: u32 = 16000;
+
+    /// Samples to feed the engine: the frame's own samples when they are
+    /// already at the model rate, otherwise a statefully resampled copy.
+    fn engine_input(&mut self, frame_rate: u32, samples: &[i16]) -> PcmBuf {
+        if frame_rate == Self::ENGINE_SAMPLERATE || frame_rate == 0 {
+            return samples.to_vec();
+        }
+        if self.engine_resampler.is_none() || self.engine_resampler_src != frame_rate {
+            match BoxedResampler::new(frame_rate as usize, Self::ENGINE_SAMPLERATE as usize) {
+                Ok(resampler) => {
+                    debug!(
+                        frame_rate,
+                        engine_rate = Self::ENGINE_SAMPLERATE,
+                        "VAD resampling frames to the model rate"
+                    );
+                    self.engine_resampler = Some(resampler);
+                    self.engine_resampler_src = frame_rate;
+                }
+                Err(e) => {
+                    warn!(frame_rate, error = %e, "VAD resampler creation failed");
+                    return samples.to_vec();
+                }
+            }
+        }
+        let Some(resampler) = self.engine_resampler.as_mut() else {
+            return samples.to_vec();
+        };
+        resampler.resample(samples)
+    }
+
     pub fn process_frame(&mut self, frame: &mut AudioFrame) -> Result<()> {
         let samples = match &frame.samples {
             Samples::PCM { samples } => samples,
@@ -210,7 +251,24 @@ impl VadProcessorInner {
         // every frame is kept, not just those completing an engine chunk:
         // decisions are cut back out of this by timestamp
         self.buf.push(frame.timestamp, frame.sample_rate, samples);
-        let results = self.vad.process(frame);
+        // The engine runs on a 16 kHz view of the frame; the frame itself is
+        // left untouched so downstream processors keep the pipeline rate.
+        let engine_rate = if frame.sample_rate == Self::ENGINE_SAMPLERATE {
+            frame.sample_rate
+        } else {
+            Self::ENGINE_SAMPLERATE
+        };
+        let mut engine_frame = AudioFrame {
+            track_id: frame.track_id.clone(),
+            samples: Samples::PCM {
+                samples: self.engine_input(frame.sample_rate, samples),
+            },
+            timestamp: frame.timestamp,
+            sample_rate: engine_rate,
+            channels: frame.channels,
+            ..Default::default()
+        };
+        let results = self.vad.process(&mut engine_frame);
         frame.speech_probability = self.vad.last_probability();
         for (is_speaking, timestamp) in results {
             self.process_vad_logic(is_speaking, timestamp, &frame.track_id)?;
@@ -363,6 +421,8 @@ impl VadProcessor {
             current_speech_start: None,
             temp_end: None,
             refer,
+            engine_resampler: None,
+            engine_resampler_src: 0,
         };
         Ok(Self { inner })
     }

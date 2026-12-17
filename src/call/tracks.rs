@@ -291,7 +291,7 @@ impl ActiveCall {
         let mut sip_track = RtcTrack::new(
             self.cancel_token.child_token(),
             track_id.clone(),
-            self.track_config.clone(),
+            self.leg_track_config(),
             rtc_config,
         )
         .with_ssrc(ssrc);
@@ -374,6 +374,27 @@ impl ActiveCall {
         opt
     }
 
+    /// The call's internal pipeline sample rate: `8000` when the call option
+    /// sets `sampleRate: 8000`, otherwise the default 16 kHz.
+    pub(super) fn pipeline_samplerate(&self) -> u32 {
+        self.progress
+            .load()
+            .option
+            .as_ref()
+            .map(|o| o.pipeline_samplerate())
+            .unwrap_or(crate::media::INTERNAL_SAMPLERATE)
+    }
+
+    /// TrackConfig for new legs: the base config with the call's pipeline
+    /// sample rate applied. Passed to track constructors so chains built at
+    /// construction time (e.g. `RtcTrack::create()` clones its chain into the
+    /// RTP workers immediately) already normalize frames to the pipeline rate.
+    pub(super) fn leg_track_config(&self) -> crate::media::track::TrackConfig {
+        let mut config = self.track_config.clone();
+        config.samplerate = self.pipeline_samplerate();
+        config
+    }
+
     pub(super) async fn create_rtp_track(
         &self,
         track_id: TrackId,
@@ -416,7 +437,7 @@ impl ActiveCall {
         let mut track = RtcTrack::new(
             self.cancel_token.child_token(),
             track_id,
-            self.track_config.clone(),
+            self.leg_track_config(),
             rtc_config,
         )
         .with_ssrc(ssrc);
@@ -489,6 +510,13 @@ impl ActiveCall {
                     .unwrap_or(false),
             )
         };
+        // Apply the call's pipeline sample rate to this track's chain before
+        // any processor is attached and before `start()` clones the chain into
+        // its workers: with `sampleRate: 8000` every leg's pipeline (subscribe,
+        // recorder taps, monitor, VAD/denoise/AGC/ASR input) runs at 8 kHz.
+        track
+            .processor_chain()
+            .set_sample_rate(self.pipeline_samplerate());
         let ambiance_opt = self.merged_ambiance(call_ambiance.as_ref());
 
         let shared_ambiance = match self
@@ -691,6 +719,13 @@ impl ActiveCall {
                 // for early-media ringtone). Build processors from the accept option
                 // and append them to the running caller track.
                 let track_id = self.session_id.clone();
+                // The ringing-time option may not have carried `sampleRate`;
+                // switch the running track's chain to the accept option's
+                // pipeline rate before the processors (built for that rate)
+                // start consuming frames.
+                self.media_stream
+                    .set_track_pipeline_rate(&track_id, self.pipeline_samplerate())
+                    .await;
                 let processors = StreamEngine::create_processors(
                     self.app_state.stream_engine.clone(),
                     track_id.clone(),
@@ -771,7 +806,7 @@ impl ActiveCall {
         let ws_track = WebsocketTrack::new(
             self.cancel_token.child_token(),
             self.session_id.clone(),
-            self.track_config.clone(),
+            self.leg_track_config(),
             self.event_sender.clone(),
             audio_receiver,
             codec,
@@ -802,7 +837,7 @@ impl ActiveCall {
         let mut webrtc_track = RtcTrack::new(
             self.cancel_token.child_token(),
             self.session_id.clone(),
-            self.track_config.clone(),
+            self.leg_track_config(),
             rtc_config,
         )
         .with_ssrc(ssrc);
@@ -1116,7 +1151,7 @@ impl ActiveCall {
             let webrtc_track = RtcTrack::new(
                 self.cancel_token.child_token(),
                 self.session_id.clone(),
-                self.track_config.clone(),
+                self.leg_track_config(),
                 rtc_config,
             )
             .with_ssrc(self.ssrc);

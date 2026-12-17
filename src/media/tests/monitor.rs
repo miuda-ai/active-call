@@ -289,6 +289,7 @@ async fn forwarder_sends_metadata_query_and_headers() -> Result<()> {
         serde_json::json!("sip"),
         "2026-10-27T00:00:00Z".to_string(),
         serde_json::json!({ "tenant": "t1" }),
+        crate::media::INTERNAL_SAMPLERATE,
     );
     crate::spawn(run_monitor_forwarder(
         "s.meta".to_string(),

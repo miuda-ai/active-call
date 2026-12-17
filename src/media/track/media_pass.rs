@@ -10,8 +10,8 @@ use crate::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use audio_codec::{bytes_to_samples, resample, samples_to_bytes};
-use bytes::{Bytes, BytesMut};
+use audio_codec::{BoxedResampler, bytes_to_samples, samples_to_bytes};
+use bytes::BytesMut;
 use futures::{SinkExt, Stream, StreamExt, stream::SplitSink};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -310,6 +310,12 @@ pub struct MediaPassTrack {
     /// Set in `start()` from the event sender the media stream hands us.
     control_event_sender: Option<EventSender>,
     output_sample_rate: u32, // output sample rate
+    /// Stateful resampler from the pipeline rate to `output_sample_rate`,
+    /// rebuilt when the inbound frame rate changes. Frames are converted
+    /// BEFORE buffering so every binary frame sent to the websocket is exactly
+    /// `packet_size` bytes at the output rate.
+    output_resampler: Option<BoxedResampler>,
+    output_resampler_src: u32,
     packet_size: u32,
     // buffer the rtp/webrtc packets, send to websocket server with packet size
     buffer: Mutex<BytesMut>,
@@ -494,6 +500,8 @@ impl MediaPassTrack {
             control_rx,
             control_event_sender: None,
             output_sample_rate: sample_rate,
+            output_resampler: None,
+            output_resampler_src: 0,
             packet_size,
             buffer,
             ssrc,
@@ -811,21 +819,49 @@ impl Track for MediaPassTrack {
         }
 
         if let Samples::PCM { samples } = &packet.samples {
-            let mut buffer = self.buffer.lock().await;
+            // Convert to the websocket's rate BEFORE buffering: the buffer then
+            // holds audio at `output_sample_rate` and each split is exactly
+            // `packet_size` bytes (e.g. 1600 B = 100 ms at 8 kHz). The
+            // resampler is stateful, so chunk boundaries stay continuous.
+            let samples = if packet.sample_rate == self.output_sample_rate
+                || packet.sample_rate == 0
+            {
+                samples.clone()
+            } else {
+                if self.output_resampler.is_none() || self.output_resampler_src != packet.sample_rate
+                {
+                    match BoxedResampler::new(
+                        packet.sample_rate as usize,
+                        self.output_sample_rate as usize,
+                    ) {
+                        Ok(resampler) => {
+                            self.output_resampler = Some(resampler);
+                            self.output_resampler_src = packet.sample_rate;
+                        }
+                        Err(e) => {
+                            warn!(
+                                track_id = %self.track_id,
+                                from = packet.sample_rate,
+                                to = self.output_sample_rate,
+                                error = %e,
+                                "media pass output resampler creation failed; dropping frame"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                let resampler = self
+                    .output_resampler
+                    .as_mut()
+                    .expect("resampler was just created");
+                resampler.resample(samples)
+            };
             let bytes = samples_to_bytes(samples.as_slice());
+            let mut buffer = self.buffer.lock().await;
             buffer.reserve(bytes.len());
             buffer.extend_from_slice(bytes.as_slice());
             while buffer.len() >= self.packet_size as usize {
                 let chunk = buffer.split_to(self.packet_size as usize).freeze();
-                let chunk = if packet.sample_rate == self.output_sample_rate {
-                    chunk
-                } else {
-                    let samples = bytes_to_samples(&chunk);
-                    let resample =
-                        resample(&samples, packet.sample_rate, self.output_sample_rate);
-                    let bytes = samples_to_bytes(resample.as_slice());
-                    Bytes::copy_from_slice(bytes.as_slice())
-                };
                 let chunk_len = chunk.len();
                 match &self.transport {
                     MediaPassTransport::Url(_) => {
@@ -859,6 +895,7 @@ impl Track for MediaPassTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn new_track(input_sample_rate: u32, output_sample_rate: u32) -> MediaPassTrack {
         MediaPassTrack::new(
@@ -1071,6 +1108,129 @@ mod tests {
             .expect("server channel closed");
         assert_eq!(chunk.len(), 640);
         assert_eq!(i16::from_le_bytes([chunk[0], chunk[1]]), 4321);
+
+        track.cancel_token().cancel();
+    }
+
+    fn pcm_frame_at(rate: u32, samples: usize, value: i16) -> AudioFrame {
+        AudioFrame {
+            samples: Samples::PCM {
+                samples: vec![value; samples],
+            },
+            sample_rate: rate,
+            channels: 1,
+            ..Default::default()
+        }
+    }
+
+    /// 8 kHz call: frames arrive already at the output rate and every binary
+    /// frame sent to the websocket is exactly `packetSize` bytes (e.g.
+    /// 1600 B = 100 ms at 8 kHz). No resampling happens on the path.
+    #[tokio::test]
+    async fn send_packet_8k_pipeline_emits_exact_packet_sizes() {
+        let (_client_tx, client_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let (packet_tx, _packet_rx) = tokio::sync::mpsc::unbounded_channel::<AudioFrame>();
+        let events = crate::event::create_event_sender();
+        let mut event_rx = events.subscribe();
+
+        let mut track = MediaPassTrack::for_control_ws(
+            "session".to_string(),
+            1,
+            "server-side-track".to_string(),
+            CancellationToken::new(),
+            MediaPassOption::control_ws(8000, 8000, Some(1600), Some(20)),
+            client_rx,
+        );
+        // The call registered this track with an 8 kHz pipeline chain.
+        track.processor_chain().set_sample_rate(8000);
+        track.start(events, packet_tx).await.unwrap();
+
+        // 5 x 20 ms frames at the pipeline rate = 100 ms = exactly one packet.
+        for _ in 0..5 {
+            track.send_packet(&pcm_frame_at(8000, 160, 777)).await.unwrap();
+        }
+
+        let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("no binary event emitted")
+            .expect("event channel closed");
+        match event {
+            SessionEvent::Binary { data, .. } => {
+                assert_eq!(data.len(), 1600, "one 100 ms packet at 8 kHz");
+                assert_eq!(i16::from_le_bytes([data[0], data[1]]), 777);
+            }
+            other => panic!("expected binary audio event, got {other:?}"),
+        }
+
+        track.cancel_token().cancel();
+    }
+
+    /// 16 kHz pipeline frames are resampled to the output rate BEFORE the
+    /// buffer is chunked, so every emitted frame is still exactly `packetSize`
+    /// bytes at the output rate (the old code chunked first and resampled per
+    /// chunk, emitting half-size frames).
+    #[tokio::test]
+    async fn send_packet_resamples_before_buffering() {
+        let (_client_tx, client_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let (packet_tx, _packet_rx) = tokio::sync::mpsc::unbounded_channel::<AudioFrame>();
+        let events = crate::event::create_event_sender();
+        let mut event_rx = events.subscribe();
+
+        let mut track = MediaPassTrack::for_control_ws(
+            "session".to_string(),
+            1,
+            "server-side-track".to_string(),
+            CancellationToken::new(),
+            MediaPassOption::control_ws(8000, 8000, Some(1600), Some(20)),
+            client_rx,
+        );
+        // 16 kHz pipeline: frames arrive at 16 kHz, the websocket wants 8 kHz.
+        track.processor_chain().set_sample_rate(16000);
+        track.start(events, packet_tx).await.unwrap();
+
+        // 20 x 20 ms frames at 16 kHz = 400 ms of audio → ~400 ms at 8 kHz
+        // = ~6400 bytes = four 1600-byte packets (± resampler rounding).
+        for _ in 0..20 {
+            track
+                .send_packet(&pcm_frame_at(16000, 320, 4242))
+                .await
+                .unwrap();
+        }
+
+        let mut total = 0;
+        let mut packets = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            let SessionEvent::Binary { data, .. } = event else {
+                continue;
+            };
+            assert_eq!(data.len(), 1600, "each packet is packetSize bytes");
+            // The resampler's startup transient damps the first samples of the
+            // stream; the vast majority of each packet must carry the level.
+            let in_level = data[2..]
+                .chunks_exact(2)
+                .filter(|s| i16::from_le_bytes([s[0], s[1]]) == 4242)
+                .count();
+            if in_level * 10 < (data.len() / 2) * 9 {
+                let preview: Vec<i16> = data[2..40]
+                    .chunks_exact(2)
+                    .map(|s| i16::from_le_bytes([s[0], s[1]]))
+                    .collect();
+                panic!(
+                    "packet audio lost the input level: {in_level}/{} samples; preview {preview:?}",
+                    data.len() / 2
+                );
+            }
+            total += data.len();
+            packets += 1;
+        }
+        assert!(
+            (3..=5).contains(&packets),
+            "400 ms at 8 kHz = ~four 1600-byte packets, got {packets}"
+        );
+        assert_eq!(total, packets * 1600);
+        // Everything not yet emitted stays buffered (nothing was dropped and
+        // nothing larger than packetSize ever left).
+        assert!(track.buffer.lock().await.len() < 1600);
 
         track.cancel_token().cancel();
     }

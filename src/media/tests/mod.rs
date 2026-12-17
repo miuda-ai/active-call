@@ -7,6 +7,7 @@ mod native_recorder_rtc;
 mod perf_analysis;
 mod perf_rtp_recorder;
 mod playout_rtc;
+mod pipeline_rate;
 mod recorder;
 mod recorder_follow_bridge;
 mod recorder_rtp;

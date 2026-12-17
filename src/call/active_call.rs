@@ -1692,12 +1692,10 @@ impl ActiveCall {
                 recorder_file, "created recording file"
             );
 
-            let track_samplerate = self.track_config.samplerate;
-            let recorder_samplerate = if track_samplerate > 0 {
-                track_samplerate
-            } else {
-                recorder_option.samplerate
-            };
+            // Record at the call's pipeline rate: with `sampleRate: 8000` the
+            // whole recording is 8 kHz. (Explicit `nativeSamplerate` still
+            // overrides: the recorder then captures at the wire's own rate.)
+            let recorder_samplerate = self.pipeline_samplerate();
             let recorder_ptime = if recorder_option.ptime == 0 {
                 200
             } else {
@@ -1862,6 +1860,7 @@ impl ActiveCall {
             serde_json::json!(self.call_type.clone()),
             self.start_time.to_rfc3339(),
             serde_json::json!(self.extras.load_full().as_ref()),
+            self.pipeline_samplerate(),
         );
         info!(
             session_id = self.session_id,
@@ -3003,7 +3002,7 @@ impl ActiveCall {
             self.session_id.clone(),
             target_bridge_sender,
             self_bridge_receiver,
-            self.track_config.clone(),
+            self.leg_track_config(),
             self.cancel_token.child_token(),
             rand::random::<u32>(),
             self_paused,
@@ -3014,7 +3013,7 @@ impl ActiveCall {
             target.session_id.clone(),
             self_bridge_sender,
             target_bridge_receiver,
-            target.track_config.clone(),
+            target.leg_track_config(),
             target.cancel_token.child_token(),
             rand::random::<u32>(),
             target_paused,

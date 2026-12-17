@@ -199,8 +199,10 @@ The `mediaPass` option in `CallOption` configures the WebSocket connection for a
 - `useControlWs` (boolean, optional): Reuse the call's existing control WebSocket (`/call/sip`) instead of dialing `url`. No second WebSocket connection is opened. Client → call binary frames are buffered and played at `ptime`; call → client audio is emitted on the same WebSocket as raw PCM binary chunks of `packetSize` bytes (no track-index header). `subscribe` is ignored while this is enabled. Uses the `server-side-track` (agent leg), so sending `tts`/`play`/`interrupt` replaces it just like the dial-out mediaPass.
 - `inputSampleRate` (number): Sample rate of audio received from the WebSocket server (also the sample rate of the track)
 - `outputSampleRate` (number): Sample rate of audio sent to the WebSocket server
-- `packetSize` (number, optional): Packet size sent to WebSocket server, default is 100 ms of PCM (3200 bytes at 16 kHz)
+- `packetSize` (number, optional): Packet size sent to WebSocket server, default is 100 ms of PCM (3200 bytes at 16 kHz). Every binary frame is exactly `packetSize` bytes at `outputSampleRate`: call audio is resampled to the output rate before chunking, so at 8 kHz a 1600-byte `packetSize` is 100 ms.
 - `ptime` (numer, optional): if ptime is set, server will buffering the input audio, and playing it with `ptime` period (default 20 ms, max 40 ms)
+
+**8 kHz calls:** set the call-level `sampleRate: 8000` together with `inputSampleRate`/`outputSampleRate` `8000` to run the entire call at 8 kHz — an 8 kHz PCMU trunk then flows through the pipeline with zero resampling, and `subscribe` output and the recording are 8 kHz as well.
 
 ### MediaPass over the control WebSocket
 
@@ -227,6 +229,29 @@ Frame format on the control WebSocket:
 - client → server: raw PCM16LE (mono) at `inputSampleRate`; any frame size is accepted (it is buffered internally).
 - server → client: raw PCM16LE at `outputSampleRate`, chunked to `packetSize` bytes (default 100 ms).
 - There is **no** `[trackIndex]` prefix; that format belongs to `subscribe` and is suppressed when `useControlWs` is active.
+
+8 kHz example (`sampleRate` switches the whole call — subscribe, recording, VAD/denoise — to 8 kHz):
+
+```json
+{
+  "command": "invite",
+  "option": {
+    "caller": "sip:bot@rustpbx.com",
+    "callee": "sip:+15551234567@carrier.example",
+    "sampleRate": 8000,
+    "recorder": { "recorderFile": "/recordings/call" },
+    "mediaPass": {
+      "useControlWs": true,
+      "inputSampleRate": 8000,
+      "outputSampleRate": 8000,
+      "packetSize": 320,
+      "ptime": 20
+    }
+  }
+}
+```
+
+Here `packetSize: 320` is 20 ms of 8 kHz PCM16, and the recording WAV carries an 8000 Hz header.
 
 
 ### MediaPass Example Usage
@@ -877,6 +902,7 @@ The `CallOption` object is used in `invite` and `accept` commands and contains t
     "enabled": true,
     "confidenceThreshold": 0.8
   },
+  "sampleRate": 8000,
   "sip": {
     "username": "user",
     "password": "password",
@@ -901,13 +927,14 @@ The `CallOption` object is used in `invite` and `accept` commands and contains t
 
 **CallOption Fields:**
 - `denoise` (boolean, optional): Enable noise reduction for audio processing
+- `sampleRate` (number, optional): Internal pipeline sample rate for the whole call. `8000` runs the media pipeline — subscribe output, recording, monitor taps, VAD/denoise/AGC/ASR input and the media-pass uplink — at 8 kHz (an 8 kHz PCMU call then has zero resampling end to end). Anything else uses the default 16 kHz. Only `8000` and `16000` are accepted; VAD and the offline sensevoice ASR resample to their own 16 kHz model rate internally, other components consume the pipeline rate directly. Set it consistently on `ringing`/`accept`/`invite`.
 - `agc` (AGCOption, optional): Enable Automatic Gain Control (AGC); use `{}` for defaults or specify fields
 - `offer` (string, optional): SDP offer string for WebRTC/SIP negotiation
 - `callee` (string, optional): Callee's SIP URI or phone number (e.g., "sip:bob@rustpbx.com")
 - `caller` (string, optional): Caller's SIP URI or phone number (e.g., "sip:alice@rustpbx.com")
 - `recorder` (RecorderOption, optional): Call recording configuration
   - `recorderFile` (string): Path to the recording file
-  - `samplerate` (number): Recording sample rate in Hz (default: 16000)
+  - `samplerate` (number): Recording sample rate in Hz (default: follows the call's `sampleRate`, i.e. 16000 or 8000)
   - `ptime` (number): Packet time in milliseconds (default: 200)
   - `nativeSamplerate` (boolean, optional): Record at the source's native sample rate instead of 16 kHz
   - `swapChannels` (boolean, optional): Put the session's own leg on the right channel and everything else (bridged peer, TTS, playback) on the left. Default layout is own leg left.
@@ -918,7 +945,7 @@ The `CallOption` object is used in `invite` and `accept` commands and contains t
   - `appId` (string, optional): Application ID for the ASR service
   - `secretId` (string, optional): Secret ID for authentication
   - `secretKey` (string, optional): Secret key for authentication
-  - `modelType` (string, optional): ASR model type (e.g., "16k_zh", "8k_en")
+  - `modelType` (string, optional): ASR model type (e.g., "16k_zh", "8k_en"). With `sampleRate: 8000` pick an 8 kHz model (e.g. `8k_zh`) so the provider receives the pipeline audio without resampling; the offline `sensevoice` provider resamples to 16 kHz internally.
   - `bufferSize` (number, optional): Audio buffer size in bytes
   - `samplerate` (number, optional): Audio sample rate for ASR processing
   - `endpoint` (string, optional): Custom ASR service endpoint URL

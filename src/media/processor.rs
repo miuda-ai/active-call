@@ -1,10 +1,12 @@
-use super::INTERNAL_SAMPLERATE;
 use super::track::track_codec::TrackCodec;
 use crate::event::{EventSender, SessionEvent};
 use crate::media::{AudioFrame, Samples, SourcePacket, TrackId};
 use anyhow::Result;
 use std::any::Any;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicU32, Ordering},
+};
 use tokio::sync::mpsc;
 
 pub trait Processor: Send + Sync + Any {
@@ -56,7 +58,12 @@ impl Samples {
 pub struct ProcessorChain {
     processors: Arc<Mutex<Vec<Box<dyn Processor>>>>,
     pub codec: TrackCodec,
-    sample_rate: u32,
+    /// Rate every PCM frame is normalized to before the processors run.
+    /// Shared via `Arc<AtomicU32>` for the same reason as `raw_tap`: workers
+    /// clone the chain (e.g. `RtcTrack::create()`), and `set_sample_rate` on
+    /// any clone must reach all of them — the call's pipeline rate can be
+    /// applied after a track is already running (ringing → accept).
+    sample_rate: Arc<AtomicU32>,
     pub force_decode: bool,
     /// Optional raw tap: when set, frames are mirrored to this channel at
     /// their native (pre-resample) sample rate right after decoding, before
@@ -92,11 +99,14 @@ fn lock_processors(
 }
 
 impl ProcessorChain {
-    pub fn new(_sample_rate: u32) -> Self {
+    /// Create a chain that normalizes every PCM frame to `sample_rate` before
+    /// the processors run. Tracks pass their own rate here (usually the call's
+    /// pipeline rate: 16 kHz by default, 8 kHz with `sampleRate: 8000`).
+    pub fn new(sample_rate: u32) -> Self {
         Self {
             processors: Arc::new(Mutex::new(Vec::new())),
             codec: TrackCodec::new(),
-            sample_rate: INTERNAL_SAMPLERATE,
+            sample_rate: Arc::new(AtomicU32::new(sample_rate)),
             force_decode: true,
             raw_tap: Arc::new(RwLock::new(None)),
             tap_owner: Arc::new(RwLock::new(None)),
@@ -104,6 +114,20 @@ impl ProcessorChain {
     }
     pub fn set_raw_tap(&mut self, tap: Option<mpsc::UnboundedSender<AudioFrame>>) {
         *self.raw_tap.write().unwrap() = tap;
+    }
+
+    /// Set the rate every PCM frame is normalized to before the processors
+    /// run. `new()` takes the initial value (usually the call's pipeline
+    /// rate: 16 kHz by default, 8 kHz with `sampleRate: 8000`). The rate is
+    /// shared with every clone of the chain, so it can also be applied to a
+    /// track that is already running.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate.store(sample_rate, Ordering::SeqCst);
+    }
+
+    /// The rate frames are normalized to (diagnostics/tests).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::SeqCst)
     }
     /// Restrict the raw tap to frames owned by `owner` (see `tap_owner`).
     pub fn set_tap_owner(&mut self, owner: Option<TrackId>) {
@@ -195,14 +219,15 @@ impl ProcessorChain {
         }
 
         if let Samples::PCM { samples } = &mut frame.samples {
-            if frame.sample_rate != self.sample_rate {
+            let pipeline_rate = self.sample_rate.load(Ordering::SeqCst);
+            if frame.sample_rate != pipeline_rate {
                 let new_samples = self.codec.resample(
                     std::mem::take(samples),
                     frame.sample_rate,
-                    self.sample_rate,
+                    pipeline_rate,
                 );
                 *samples = new_samples;
-                frame.sample_rate = self.sample_rate;
+                frame.sample_rate = pipeline_rate;
             }
             if frame.channels == 2 {
                 convert_to_mono(samples, 2);
@@ -267,6 +292,7 @@ impl Processor for SubscribeProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::INTERNAL_SAMPLERATE;
 
     /// Regression: `RtcTrack::create()` clones the chain into its worker
     /// tasks *before* the recorder attaches the raw tap (native-samplerate

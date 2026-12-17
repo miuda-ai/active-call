@@ -15,6 +15,7 @@ use crate::event::{EventSender, SessionEvent};
 use crate::media::processor::Processor;
 use crate::media::{AudioFrame, Samples};
 use anyhow::Result;
+use audio_codec::BoxedResampler;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -56,6 +57,10 @@ pub struct RingbackDetectionProcessor {
     total_accumulated: usize,
     early_media_received: Arc<AtomicBool>,
     first_detection_done: bool,
+    /// Stateful resampler to the model's 16 kHz when the pipeline runs at a
+    /// different rate (e.g. `sampleRate: 8000`); rebuilt if the rate changes.
+    resampler: Option<BoxedResampler>,
+    resampler_src: u32,
     model: Arc<RingbackModel>,
     pool: Arc<RingbackPool>,
     handle: Arc<TrackHandle>,
@@ -113,6 +118,8 @@ impl RingbackDetectionProcessor {
             total_accumulated: 0,
             early_media_received,
             first_detection_done: false,
+            resampler: None,
+            resampler_src: 0,
             model,
             pool,
             handle,
@@ -196,7 +203,38 @@ impl Processor for RingbackDetectionProcessor {
             return Ok(());
         }
 
-        self.ring.push_i16(samples);
+        // The model consumes 16 kHz PCM; the pipeline may run at another rate
+        // (8 kHz with `sampleRate: 8000`). Resample a copy; the frame itself is
+        // untouched.
+        let samples = if frame.sample_rate == SAMPLE_RATE || frame.sample_rate == 0 {
+            samples.clone()
+        } else {
+            if self.resampler.is_none() || self.resampler_src != frame.sample_rate {
+                match BoxedResampler::new(frame.sample_rate as usize, SAMPLE_RATE as usize) {
+                    Ok(resampler) => {
+                        self.resampler = Some(resampler);
+                        self.resampler_src = frame.sample_rate;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            frame_rate = frame.sample_rate,
+                            error = %e,
+                            "ringback detection resampler creation failed"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            self.resampler
+                .as_mut()
+                .expect("resampler was just created")
+                .resample(samples)
+        };
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        self.ring.push_i16(&samples);
         self.total_accumulated += samples.len();
         self.samples_since_last_inference += samples.len();
 

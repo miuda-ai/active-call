@@ -63,6 +63,9 @@ pub struct PlaybookConfig {
     pub dtmf_collectors: Option<HashMap<String, DtmfCollectorConfig>>,
     pub realtime: Option<RealtimeOption>,
     pub ringback_detection: Option<RingbackDetectionOption>,
+    /// Internal pipeline sample rate for the call (8000 or 16000, see
+    /// `CallOption::samplerate`).
+    pub samplerate: Option<u32>,
     /// Side-path audio distribution (see `media::monitor`).
     pub monitor: Option<MonitorOption>,
     pub posthook: Option<PostHookConfig>,

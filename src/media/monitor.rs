@@ -21,7 +21,7 @@
 //! rejected upgrade or a dropped connection logs a warning and gives up for
 //! the rest of the call — audio is simply not published, the call itself is
 //! unaffected.
-use crate::media::{AudioFrame, INTERNAL_SAMPLERATE, Samples, TrackId};
+use crate::media::{AudioFrame, Samples, TrackId};
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
@@ -173,6 +173,7 @@ pub fn monitor_start_metadata(
     call_type: serde_json::Value,
     started_at: String,
     extras: serde_json::Value,
+    sample_rate: u32,
 ) -> serde_json::Value {
     json!({
         "event": "monitor_start",
@@ -180,10 +181,10 @@ pub fn monitor_start_metadata(
         "callType": call_type,
         "startedAt": started_at,
         "format": "pcm16/mono",
-        "sampleRate": INTERNAL_SAMPLERATE,
+        "sampleRate": sample_rate,
         "legs": [
-            { "leg": LEG_AGENT, "direction": "agent", "sampleRate": INTERNAL_SAMPLERATE },
-            { "leg": LEG_CALLER, "direction": "caller", "sampleRate": INTERNAL_SAMPLERATE },
+            { "leg": LEG_AGENT, "direction": "agent", "sampleRate": sample_rate },
+            { "leg": LEG_CALLER, "direction": "caller", "sampleRate": sample_rate },
         ],
         "extras": extras,
     })
@@ -360,6 +361,7 @@ fn tag_frame(leg: u8, pcm: BytesMut) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::INTERNAL_SAMPLERATE;
 
     #[test]
     fn monitor_option_parses_camel_case() {
@@ -393,6 +395,7 @@ mod tests {
             json!("sip"),
             "2026-10-27T00:00:00Z".to_string(),
             json!({ "k": "v" }),
+            INTERNAL_SAMPLERATE,
         );
         assert_eq!(metadata["event"], "monitor_start");
         assert_eq!(metadata["sessionId"], "s.1");
@@ -403,5 +406,15 @@ mod tests {
         assert_eq!(metadata["legs"][1]["leg"], LEG_CALLER);
         assert_eq!(metadata["legs"][1]["direction"], "caller");
         assert_eq!(metadata["extras"]["k"], "v");
+
+        let metadata = monitor_start_metadata(
+            "s.1",
+            json!("sip"),
+            "2026-10-27T00:00:00Z".to_string(),
+            json!({}),
+            8000,
+        );
+        assert_eq!(metadata["sampleRate"], 8000);
+        assert_eq!(metadata["legs"][0]["sampleRate"], 8000);
     }
 }

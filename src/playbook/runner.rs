@@ -295,6 +295,9 @@ pub fn apply_playbook_config(option: &mut CallOption, config: &PlaybookConfig) {
     if let Some(monitor) = config.monitor.clone() {
         option.monitor = Some(monitor);
     }
+    if config.samplerate.is_some() {
+        option.sample_rate = config.samplerate;
+    }
 }
 
 #[cfg(test)]

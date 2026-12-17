@@ -1,5 +1,4 @@
 use super::{
-    INTERNAL_SAMPLERATE,
     agc::AutomaticGainControl,
     asr_processor::AsrProcessor,
     denoiser::{NoiseReducer, spawn_answer_watcher},
@@ -292,6 +291,10 @@ impl StreamEngine {
         Box::pin(async move {
             let mut processors = vec![];
             debug!(%track_id, "Creating processors for track");
+            // The call's internal pipeline rate: processors are created for it
+            // so with `sampleRate: 8000` VAD/denoise/AGC/ASR consume the 8 kHz
+            // frames directly (no hidden resample back to 16 kHz).
+            let pipeline_rate = option.pipeline_samplerate();
 
             if let Some(realtime_option) = option.realtime {
                 debug!(%track_id, "Adding RealtimeProcessor");
@@ -301,6 +304,7 @@ impl StreamEngine {
                     event_sender.clone(),
                     packet_sender.clone(),
                     realtime_option,
+                    pipeline_rate,
                 )?;
                 processors.push(Box::new(realtime_processor) as Box<dyn Processor>);
                 // In realtime mode, we usually don't need separate VAD or ASR processors
@@ -313,8 +317,7 @@ impl StreamEngine {
                     debug!(%track_id, "Adding NoiseReducer processor");
                     let answered = Arc::new(AtomicBool::new(false));
                     spawn_answer_watcher(event_sender.subscribe(), answered.clone());
-                    let noise_reducer =
-                        NoiseReducer::new(INTERNAL_SAMPLERATE as usize, answered);
+                    let noise_reducer = NoiseReducer::new(pipeline_rate as usize, answered);
                     processors.push(Box::new(noise_reducer) as Box<dyn Processor>);
                 }
                 _ => {}
@@ -322,7 +325,11 @@ impl StreamEngine {
             match option.vad {
                 Some(mut option) => {
                     debug!(%track_id, "Adding VadProcessor processor type={:?}", option.r#type);
-                    option.samplerate = INTERNAL_SAMPLERATE;
+                    // The processor adapts to the pipeline rate itself: it
+                    // resamples frames to the 16 kHz the model expects (see
+                    // `VadProcessorInner::process_frame`) without touching the
+                    // frame other processors still see.
+                    option.samplerate = pipeline_rate;
                     let vad_processor: Box<dyn Processor + 'static> = engine.create_vad_processor(
                         cancel_token.child_token(),
                         event_sender.clone(),
@@ -334,13 +341,16 @@ impl StreamEngine {
             }
             if let Some(agc_option) = option.agc.clone() {
                 debug!(%track_id, "Adding AutomaticGainControl processor");
-                let agc = AutomaticGainControl::new(INTERNAL_SAMPLERATE as u32, agc_option)?;
+                let agc = AutomaticGainControl::new(pipeline_rate, agc_option)?;
                 processors.push(Box::new(agc) as Box<dyn Processor>);
             }
             match option.asr {
                 Some(mut option) => {
                     debug!(%track_id, "Adding AsrProcessor processor provider={:?}", option.provider);
-                    option.samplerate = Some(INTERNAL_SAMPLERATE);
+                    // ASR follows the pipeline rate: an 8 kHz call streams 8 kHz
+                    // PCM to the provider (no resample). The offline sensevoice
+                    // client resamples to its internal 16 kHz itself.
+                    option.samplerate = Some(pipeline_rate);
                     let asr_processor = engine
                         .create_asr_processor(
                             track_id.clone(),

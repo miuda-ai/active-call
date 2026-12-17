@@ -2,7 +2,7 @@ use super::processor::Processor;
 use crate::{
     RealtimeOption, RealtimeType,
     event::{EventSender, SessionEvent},
-    media::{AudioFrame, INTERNAL_SAMPLERATE, Samples, TrackId},
+    media::{AudioFrame, Samples, TrackId},
 };
 use anyhow::{Result, anyhow};
 use audio_codec::BoxedResampler;
@@ -34,6 +34,7 @@ impl RealtimeProcessor {
         event_sender: EventSender,
         packet_sender: mpsc::UnboundedSender<AudioFrame>,
         option: RealtimeOption,
+        pipeline_samplerate: u32,
     ) -> Result<Self> {
         let (audio_tx, audio_rx) = mpsc::unbounded_channel::<Vec<i16>>();
 
@@ -45,6 +46,7 @@ impl RealtimeProcessor {
                 packet_sender,
                 audio_rx,
                 option,
+                pipeline_samplerate,
             )
             .await
             {
@@ -74,6 +76,7 @@ async fn run_realtime_loop(
     packet_sender: mpsc::UnboundedSender<AudioFrame>,
     mut audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
     option: RealtimeOption,
+    pipeline_samplerate: u32,
 ) -> Result<()> {
     let provider = option.provider.clone().unwrap_or(RealtimeType::OpenAI);
     let model = option.model.clone().unwrap_or_else(|| match provider {
@@ -115,11 +118,12 @@ async fn run_realtime_loop(
         .await?;
 
     let mut event_rx = event_sender.subscribe();
-    // OpenAI and Azure use 24 kHz PCM16. Custom endpoints use the existing 16 kHz audio.
+    // OpenAI and Azure use 24 kHz PCM16. Custom endpoints use the pipeline
+    // rate audio unchanged.
     let mut resamplers = match provider {
         RealtimeType::OpenAI | RealtimeType::Azure => Some((
-            BoxedResampler::new(INTERNAL_SAMPLERATE as usize, REALTIME_SAMPLE_RATE as usize)?,
-            BoxedResampler::new(REALTIME_SAMPLE_RATE as usize, INTERNAL_SAMPLERATE as usize)?,
+            BoxedResampler::new(pipeline_samplerate as usize, REALTIME_SAMPLE_RATE as usize)?,
+            BoxedResampler::new(REALTIME_SAMPLE_RATE as usize, pipeline_samplerate as usize)?,
         )),
         RealtimeType::Other(_) => None,
     };
@@ -177,7 +181,7 @@ async fn run_realtime_loop(
                                         track_id: "server-side-track".to_string(),
                                         samples: Samples::PCM { samples },
                                         timestamp: crate::media::get_timestamp(),
-                                        sample_rate: INTERNAL_SAMPLERATE,
+                                        sample_rate: pipeline_samplerate,
                                         channels: 1,
                                         ..Default::default()
                                     })?;
@@ -331,6 +335,7 @@ fn build_realtime_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::INTERNAL_SAMPLERATE;
 
     fn header<'r>(request: &'r Request<()>, name: &str) -> Option<&'r str> {
         request
@@ -499,6 +504,7 @@ mod tests {
                 events,
                 packet_tx,
                 option,
+                INTERNAL_SAMPLERATE,
             )
             .unwrap();
             processor

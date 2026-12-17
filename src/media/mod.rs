@@ -25,6 +25,27 @@ pub mod volume_control;
 pub use audio_codec::PcmBuf;
 pub use audio_codec::Sample;
 pub const INTERNAL_SAMPLERATE: u32 = 16000;
+/// The 8 kHz pipeline rate selectable per call via `CallOption::samplerate`.
+pub const PIPELINE_SAMPLERATE_8K: u32 = 8000;
+
+/// Validate a caller-supplied pipeline sample rate. Only 8 kHz and the
+/// default 16 kHz are supported; anything else is clamped to the default with
+/// a warning. Returns `None` for `None` (unspecified).
+pub fn validate_pipeline_samplerate(rate: Option<u32>) -> Option<u32> {
+    match rate {
+        None | Some(0) => None,
+        Some(8000) | Some(16000) => rate,
+        Some(other) => {
+            tracing::warn!(
+                requested = other,
+                fallback = INTERNAL_SAMPLERATE,
+                "unsupported call samplerate, falling back to {}",
+                INTERNAL_SAMPLERATE
+            );
+            Some(INTERNAL_SAMPLERATE)
+        }
+    }
+}
 pub type TrackId = String;
 pub type PayloadBuf = Vec<u8>;
 

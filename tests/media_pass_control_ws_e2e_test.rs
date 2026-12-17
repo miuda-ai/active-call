@@ -369,3 +369,224 @@ async fn sip_call_with_media_pass_over_control_ws() {
         "callee received only PCMU silence although PCM audio was streamed"
     );
 }
+
+/// Full 8 kHz pipeline: `sampleRate: 8000` switches the call's internal
+/// pipeline to 8 kHz. With `mediaPass.useControlWs` at 8 kHz and a recorder
+/// attached, the test asserts:
+/// - the control-websocket audio is 8 kHz PCM chunked to `packetSize`
+///   (320 B = 20 ms at 8 kHz) and carries the callee's audio level;
+/// - after hangup the recording is a valid 8 kHz stereo WAV of the expected
+///   duration with the callee's audio present.
+#[tokio::test]
+async fn sip_call_media_pass_8k_records_8k_audio() {
+    tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let node = spawn_node().await;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let recording_path = temp_dir.path().join("recording-8k");
+
+    let uas_sip = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uas_media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uas_port = uas_sip.local_addr().unwrap().port();
+    let uas_media_port = uas_media.local_addr().unwrap().port();
+
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/call/sip?id=media-pass-8k-e2e",
+        node.http_port
+    );
+    let (ws, _) = connect_async(ws_url).await.expect("WS connect failed");
+    let (mut bot_sink, mut bot_stream) = ws.split();
+
+    // 320 bytes = 20 ms of 8 kHz PCM16: with the caller leg decoding PCMU to
+    // the 8 kHz pipeline, each RTP frame fills exactly one packet.
+    bot_sink
+        .send(Message::text(
+            json!({
+                "command": "invite",
+                "option": {
+                    "caller": "sip:bot@127.0.0.1",
+                    "callee": format!("sip:agent@127.0.0.1:{uas_port}"),
+                    "sampleRate": 8000,
+                    "recorder": {
+                        "recorderFile": recording_path.to_str().unwrap()
+                    },
+                    "mediaPass": {
+                        "useControlWs": true,
+                        "inputSampleRate": 8000,
+                        "outputSampleRate": 8000,
+                        "packetSize": 320,
+                        "ptime": 20
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("failed to send invite");
+
+    let (invite_msg, _invite_src) = answer_invite(&uas_sip, uas_media_port, uas_port).await;
+    assert!(
+        wait_for_event(&mut bot_stream, "\"event\":\"answer\"", Duration::from_secs(10)).await,
+        "bot never received the answer event"
+    );
+    let (host, port) = sdp_media_endpoint(&invite_msg);
+    let server_media: std::net::SocketAddr = format!("{host}:{port}").parse().unwrap();
+
+    // The reference level the callee's PCMU payload decodes to.
+    let expected_level = {
+        let mut decoder = audio_codec::pcmu::PcmuDecoder::new();
+        let decoded = audio_codec::Decoder::decode(&mut decoder, &[0x77u8]);
+        decoded[0]
+    };
+    assert!(expected_level != 0, "PCMU 0x77 must decode to audio");
+
+    // ── callee -> client: 1 s of constant-level PCMU ─────────────────────
+    let payload = vec![0x77u8; 160]; // 20 ms PCMU
+    let send_rtp = 50u16;
+    let mut binary_sizes: Vec<usize> = Vec::new();
+    let mut recv_buf = Vec::new();
+    for seq in 0..send_rtp {
+        let pkt = rtp_packet(seq, seq as u32 * 160, 0x1234_5678, &payload);
+        uas_media.send_to(&pkt, server_media).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Drain whatever arrived while sending.
+        while let Ok(msg) = tokio::time::timeout(Duration::from_millis(0), bot_stream.next()).await {
+            match msg {
+                Some(Ok(Message::Binary(data))) => {
+                    binary_sizes.push(data.len());
+                    recv_buf.extend_from_slice(&data);
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    }
+    // Keep draining briefly to collect the tail.
+    let tail_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < tail_deadline {
+        match tokio::time::timeout(Duration::from_millis(50), bot_stream.next()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => {
+                binary_sizes.push(data.len());
+                recv_buf.extend_from_slice(&data);
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+
+    assert!(
+        binary_sizes.len() >= 30,
+        "expected >= 30 raw PCM frames on the control websocket, got {}",
+        binary_sizes.len()
+    );
+    assert!(
+        binary_sizes.iter().all(|len| *len == 320),
+        "8 kHz control-ws audio must be chunked to packetSize (320), got sizes {:?}",
+        &binary_sizes[..binary_sizes.len().min(10).max(1)]
+    );
+    // The audio must decode to the callee's constant level (±50 %: tolerate
+    // codec jitter around the reference level).
+    let mut levels: Vec<i32> = Vec::new();
+    for chunk in recv_buf.chunks(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        levels.push(s);
+    }
+    let nonzero = levels.iter().filter(|s| s.abs() > 50).count();
+    assert!(
+        nonzero > levels.len() / 2,
+        "expected mostly non-silent PCM at the callee's level; got {nonzero}/{} nonzero",
+        levels.len()
+    );
+    let mean_abs: i64 =
+        levels.iter().map(|s| s.abs() as i64).sum::<i64>() / levels.len().max(1) as i64;
+    assert!(
+        mean_abs.abs_diff(expected_level as i64) < (expected_level as i64 / 2).max(200) as u64,
+        "PCM level {mean_abs} does not match the decoded PCMU level {expected_level}"
+    );
+
+    // ── hang up and verify the 8 kHz recording ───────────────────────────
+    bot_sink
+        .send(Message::text(json!({ "command": "hangup" }).to_string()))
+        .await
+        .expect("failed to hang up");
+    // The call may deliver the hangup event or simply close the websocket
+    // (the dialog teardown can emit Hangup after the handler already drained
+    // its event channel); both mean the call is over.
+    let mut call_ended = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), bot_stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if text.contains("\"event\":\"hangup\"") {
+                    call_ended = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                call_ended = true;
+                break;
+            }
+        }
+    }
+    assert!(call_ended, "the call never ended after the hangup command");
+
+    let recording_file = temp_dir.path().join("recording-8k.wav");
+    let mut wav_spec = None;
+    let file_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < file_deadline {
+        if let Ok(reader) = hound::WavReader::open(&recording_file) {
+            let spec = reader.spec();
+            let samples_per_channel = reader.len() / spec.channels.max(1) as u32;
+            // Wait until the recorder flushed ~1 s of audio (50 x 20 ms RTP).
+            if samples_per_channel >= 8000 / 2 {
+                wav_spec = Some((spec.sample_rate, spec.channels, samples_per_channel));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (rate, channels, samples_per_channel) = wav_spec
+        .unwrap_or_else(|| panic!("recording {} never reached ~0.5 s", recording_file.display()));
+    assert_eq!(rate, 8000, "the recording must be 8 kHz");
+    assert_eq!(channels, 2, "the recording must be stereo");
+    assert!(
+        samples_per_channel <= 8000 * 5,
+        "recording unreasonably long: {samples_per_channel} samples"
+    );
+
+    // The recording must carry the callee's audio: the own-leg channel
+    // (channel 0 by default layout) reproduces the PCMU level, the other
+    // channel (no client audio was sent) stays silent.
+    let mut reader = hound::WavReader::open(&recording_file).unwrap();
+    let mut ch0 = Vec::new();
+    let mut ch1 = Vec::new();
+    for (i, sample) in reader.samples::<i16>().enumerate() {
+        let s = sample.unwrap();
+        if i % 2 == 0 {
+            ch0.push(s);
+        } else {
+            ch1.push(s);
+        }
+    }
+    let mean_abs = |samples: &[i16]| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        samples.iter().map(|s| s.unsigned_abs() as f64).sum::<f64>() / samples.len() as f64
+    };
+    let level0 = mean_abs(&ch0);
+    let level1 = mean_abs(&ch1);
+    assert!(
+        (level0 - expected_level as f64).abs() < (expected_level as f64 / 2.0).max(200.0),
+        "recording own-leg level {level0} does not match the callee's PCMU level {expected_level}"
+    );
+    assert!(
+        level1 < 200.0,
+        "recording far channel should be silent (no client audio), got {level1}"
+    );
+}

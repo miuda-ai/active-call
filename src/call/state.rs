@@ -98,6 +98,9 @@ impl CallProgress {
             if option.realtime.is_none() {
                 option.realtime = existing.realtime.clone();
             }
+            if option.sample_rate.is_none() {
+                option.sample_rate = existing.sample_rate;
+            }
         }
         option
     }
@@ -399,6 +402,26 @@ mod tests {
             merged.realtime.and_then(|r| r.model).as_deref(),
             Some("gpt-realtime")
         );
+    }
+
+    /// The pipeline sample rate survives a later command that omits it (e.g.
+    /// an accept after ringing), and an explicit new value wins.
+    #[test]
+    fn merge_option_keeps_samplerate() {
+        let mut p = CallProgress::default();
+        p.option = Some(CallOption {
+            sample_rate: Some(8000),
+            ..Default::default()
+        });
+
+        let merged = p.merge_option(CallOption::default());
+        assert_eq!(merged.sample_rate, Some(8000));
+
+        let merged = p.merge_option(CallOption {
+            sample_rate: Some(16000),
+            ..Default::default()
+        });
+        assert_eq!(merged.sample_rate, Some(16000));
     }
 
     #[test]
